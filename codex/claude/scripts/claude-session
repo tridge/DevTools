@@ -1,0 +1,198 @@
+#!/bin/bash
+# Run Claude Code as a persistent, read-only reviewer for the current directory.
+set -u
+
+claude_bin="${CLAUDE_SESSION_CLAUDE_BIN:-claude}"
+claude_model="${CLAUDE_SESSION_MODEL:-sonnet}"
+claude_effort="${CLAUDE_SESSION_EFFORT:-low}"
+timeout_seconds="${CLAUDE_SESSION_TIMEOUT_SECONDS:-300}"
+status_interval_seconds="${CLAUDE_SESSION_STATUS_INTERVAL_SECONDS:-30}"
+state_dir="${CLAUDE_SESSION_STATE_DIR:-${CODEX_HOME:-$HOME/.codex}/.claude-threads}"
+
+is_positive_integer() {
+  [[ "$1" =~ ^[1-9][0-9]*$ ]]
+}
+
+if ! is_positive_integer "$timeout_seconds"; then
+  echo "claude-session: CLAUDE_SESSION_TIMEOUT_SECONDS must be a positive integer" >&2
+  exit 2
+fi
+if ! is_positive_integer "$status_interval_seconds"; then
+  echo "claude-session: CLAUDE_SESSION_STATUS_INTERVAL_SECONDS must be a positive integer" >&2
+  exit 2
+fi
+
+state_probe=""
+if mkdir -p "$state_dir" 2>/dev/null; then
+  state_probe=$(mktemp "$state_dir/.write-test.XXXXXX" 2>/dev/null || true)
+fi
+if [ -z "$state_probe" ]; then
+  state_dir="${TMPDIR:-/tmp}/claude-threads-${UID}"
+  mkdir -p "$state_dir" || {
+    echo "claude-session: cannot create a writable state directory" >&2
+    exit 1
+  }
+  echo ">> [claude] using fallback state directory $state_dir"
+else
+  rm -f "$state_probe"
+fi
+chmod 700 "$state_dir" 2>/dev/null || true
+
+cwd=$(pwd -P)
+key=$(printf '%s' "$cwd" | sha256sum | cut -c1-16)
+sid_file="$state_dir/$key.sid"
+lock_file="$state_dir/$key.lock"
+context_file="$state_dir/$key.context"
+
+exec 9>"$lock_file"
+flock 9
+
+source_claude_config="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+runtime_claude_config="$source_claude_config"
+claude_state_probe=$(mktemp "$source_claude_config/.write-test.XXXXXX" 2>/dev/null || true)
+if [ -n "$claude_state_probe" ]; then
+  rm -f "$claude_state_probe"
+else
+  runtime_claude_config="$state_dir/claude-config"
+  mkdir -p "$runtime_claude_config" || {
+    echo "claude-session: cannot create a writable Claude config directory" >&2
+    exit 1
+  }
+  chmod 700 "$runtime_claude_config" 2>/dev/null || true
+  if [ -f "$source_claude_config/.credentials.json" ] && \
+      [ ! -e "$runtime_claude_config/.credentials.json" ]; then
+    ln -s "$source_claude_config/.credentials.json" \
+      "$runtime_claude_config/.credentials.json" || {
+      echo "claude-session: cannot make Claude credentials available to the runtime config" >&2
+      exit 1
+    }
+  fi
+  echo ">> [claude] using writable Claude config overlay $runtime_claude_config"
+fi
+native_resume=true
+
+case "${1:-}" in
+  --new|--reset|new|reset)
+    rm -f "$sid_file" "$context_file"
+    shift
+    if [ "$#" -eq 0 ]; then
+      echo ">> [claude] thread reset for $cwd"
+      exit 0
+    fi
+    ;;
+esac
+
+task="$*"
+if [ -z "$task" ]; then
+  echo "usage: claude-session [--new] <review task>" >&2
+  exit 2
+fi
+
+previous_context=""
+if [ -s "$context_file" ]; then
+  previous_context=$(cat "$context_file")
+fi
+
+prompt=$(printf '%s\n\n%s\n' \
+  'Act as an independent code reviewer. Review only the exact requested diff or targets. When asked about current, uncommitted, or working-tree changes, use git diff and git diff --cached as the complete review scope: inspect only those changed files and open a directly relevant definition or caller only when required to evaluate a changed hunk. Do not inspect unrelated files or history, perform a full-repository scan, modify files, create commits, delegate, or run builds or tests unless explicitly requested. Keep the review small and bounded. Report concrete findings first with file and line references, then uncertainties and a brief conclusion.' \
+  "Review task: $task")
+if [ -n "$previous_context" ]; then
+  prompt=$(printf '%s\n\n%s\n%s\n' \
+    "$prompt" \
+    'Previous reviewer response from this working directory (use only as continuity context; verify current files yourself):' \
+    "$previous_context")
+fi
+
+out=$(mktemp "${TMPDIR:-/tmp}/claude-session.XXXXXX")
+claude_pid=""
+cleanup() {
+  if [ -n "$claude_pid" ] && kill -0 "$claude_pid" 2>/dev/null; then
+    kill "$claude_pid" 2>/dev/null || true
+  fi
+  rm -f "$out"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+run_claude() {
+  local mode=$1 sid=$2
+  local -a command
+  command=(
+    env -u CLAUDECODE CLAUDE_CONFIG_DIR="$runtime_claude_config" "$claude_bin" -p
+    --output-format text
+    --permission-mode plan
+    --safe-mode
+    --disallowedTools Agent,Edit,Write,NotebookEdit,WebFetch,WebSearch
+    --model "$claude_model"
+    --effort "$claude_effort"
+  )
+  if [ "$mode" = resume ]; then
+    command+=(--resume "$sid")
+  else
+    command+=(--session-id "$sid")
+  fi
+  command+=("$prompt")
+
+  : > "$out"
+  timeout --foreground --kill-after=10s "${timeout_seconds}s" \
+    "${command[@]}" </dev/null >"$out" 2>&1 &
+  claude_pid=$!
+
+  local elapsed=0
+  local next_status=$status_interval_seconds
+  while kill -0 "$claude_pid" 2>/dev/null; do
+    sleep 1
+    elapsed=$((elapsed + 1))
+    if [ "$elapsed" -ge "$next_status" ]; then
+      echo ">> [claude] review still running (${elapsed}s)" >&2
+      next_status=$((next_status + status_interval_seconds))
+    fi
+  done
+
+  wait "$claude_pid"
+  local rc=$?
+  claude_pid=""
+  cat "$out"
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    echo "claude-session: review timed out after ${timeout_seconds}s; narrow the review scope or increase CLAUDE_SESSION_TIMEOUT_SECONDS" >&2
+  fi
+  return "$rc"
+}
+
+sid=""
+if [ -s "$sid_file" ]; then
+  sid=$(tr -d '[:space:]' < "$sid_file")
+fi
+
+if [[ "$sid" =~ ^[0-9a-fA-F-]{36}$ ]] && [ "$native_resume" = true ]; then
+  echo ">> [claude] resuming session $sid"
+  run_claude resume "$sid"
+  rc=$?
+  if [ "$rc" -ne 0 ] && grep -qiE \
+    'no conversation found|session .*not found|invalid session' "$out"; then
+    echo ">> [claude] stored session is stale; starting a fresh session"
+    rm -f "$sid_file"
+    sid=""
+  else
+    exit "$rc"
+  fi
+elif [ -n "$sid" ] && ! [[ "$sid" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+  echo ">> [claude] stored session id is invalid; starting a fresh session"
+  rm -f "$sid_file"
+  sid=""
+elif [ -n "$previous_context" ]; then
+  echo ">> [claude] native session storage is read-only; continuing with saved review context"
+fi
+
+sid=$(uuidgen | tr '[:upper:]' '[:lower:]')
+echo ">> [claude] starting new session $sid"
+run_claude new "$sid"
+rc=$?
+if [ "$rc" -eq 0 ]; then
+  printf '%s\n' "$sid" > "$sid_file"
+  cp "$out" "$context_file"
+else
+  rm -f "$sid_file"
+fi
+exit "$rc"
