@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+'''
+Claude Code PreToolUse hook for Bash: whitelist gate for git push.
+
+allow: the whole command is exactly
+         [cd DIR &&] git [-C DIR]... push [safe opts] REMOTE REFSPEC... [2>&1] [| tail|head N]
+       and every destination is an allow-listed (repo top-level, remote, branch) from
+       ~/.claude/push_allow_list.jsonl (managed with git-allow-push), the remote's push
+       URLs are unchanged since it was allowed, and no config widens the push
+deny:  anything else that looks like it could push
+none:  everything else
+
+A guard against unintended pushes, not a sandbox: a command that writes a script and a
+later command that runs it can't be seen from here.
+'''
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+ALLOW_FILE = os.path.expanduser('~/.claude/push_allow_list.jsonl')
+
+SAFE_OPTS = {'-f', '--force', '--force-if-includes', '-u', '--set-upstream', '-q', '--quiet',
+             '-v', '--verbose', '--no-verify', '--progress', '--porcelain', '-n', '--dry-run',
+             '--atomic', '--no-atomic', '--no-follow-tags'}
+# shell metacharacters that can't appear in a whitelisted push
+FORBIDDEN = set('$`(){};#\\<>|&*?[]!~\n\r')
+TAIL_RE = re.compile(r'(?:\s+2>&1)?(?:\s*\|\s*(?:tail|head)(?:\s+-n)?\s+-?\d+)?\s*$')
+CD_RE = re.compile(r'^cd\s+(\S+)\s*&&\s*(.*)$', re.S)
+GENERIC = ('git push is only allowed as a standalone command of the form '
+           '`[cd DIR &&] git [-C DIR] push [opts] REMOTE BRANCH [2>&1] [| tail -N]` to a target '
+           'allowed with git-allow-push. If this command is not a push, keep the word "push" out '
+           'of it (e.g. write a commit message with the Write tool and use git commit -F FILE)')
+
+
+class Deny(Exception):
+    pass
+
+
+class NotStandalone(Exception):
+    pass
+
+
+def decide(decision, reason):
+    print(json.dumps({'hookSpecificOutput': {
+        'hookEventName': 'PreToolUse',
+        'permissionDecision': decision,
+        'permissionDecisionReason': reason}}))
+    sys.exit(0)
+
+
+def git(cwd, *args):
+    r = subprocess.run(['git', '-C', cwd, *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def push_aliases(cwd):
+    '''names of git aliases (global or for cwd's repo) that expand to a push'''
+    out = git(cwd, 'config', '--get-regexp', r'^alias\.') or ''
+    names = set()
+    for line in out.splitlines():
+        name, _, val = line.partition(' ')
+        if re.search(r'\bpush\b|send-pack', val):
+            names.add(name[len('alias.'):])
+    return names
+
+
+def suspicious(cmd, cwd):
+    '''could this command push? (deliberately broad; quotes and backslashes ignored)'''
+    norm = re.sub(r'[\'"\\]', '', cmd)
+    hasgit = re.search(r'\bgit\b|git-', norm)
+    if hasgit and re.search(r'\bpush\b', re.sub(r'\bstash\s+push\b', '', norm)):
+        return True
+    if re.search(r'send-pack|receive-pack|autocorrect', norm):
+        return True
+    if re.search(r'\bgh\b', norm) and re.search(r'git/refs|\brepo\s+sync\b|\bpush\b', norm):
+        return True
+    if hasgit:
+        # aliases can be repo-local, so also look in every repo the command switches to
+        dirs = [cwd]
+        for p in re.findall(r'(?:\bcd|\s-C)\s+(\S+)', norm):
+            dirs.append(resolve(dirs[-1], p))  # relative to the previous one, as the shell would
+        for a in set().union(*(push_aliases(x) for x in dirs)):
+            if re.search(r'\bgit\b.*\s' + re.escape(a) + r'(\s|$)', norm):
+                return True
+    return False
+
+
+def resolve(cur, path):
+    return os.path.realpath(os.path.join(cur, os.path.expanduser(path)))
+
+
+def parse_push(cmd, cwd):
+    '''(dir, remote, refspecs, opts) for a standalone push; NotStandalone or Deny otherwise'''
+    cmd = cmd.strip()
+    main = cmd[:TAIL_RE.search(cmd).start()]
+    d = cwd
+    m = CD_RE.match(main)
+    if m:
+        dtxt, main = m.groups()
+        if set(dtxt[1:] if dtxt.startswith('~') else dtxt) & FORBIDDEN:
+            raise NotStandalone('unsupported characters in cd target')
+        d = resolve(d, shlex.split(dtxt)[0])
+    bad = set(main) & FORBIDDEN
+    if bad:
+        raise NotStandalone('contains ' + ' '.join(sorted(repr(c) for c in bad)))
+    words = shlex.split(main)
+    if not words or words[0] != 'git':
+        raise NotStandalone('not a plain git command')
+    i = 1
+    while i + 1 < len(words) and words[i] == '-C':
+        d = resolve(d, words[i + 1])
+        i += 2
+    if i >= len(words) or words[i] != 'push':
+        raise NotStandalone('only `git [-C DIR] push` is accepted')
+    opts, pos, endopts = [], [], False
+    for w in words[i + 1:]:
+        if not endopts and w == '--':
+            endopts = True
+        elif not endopts and w.startswith('-'):
+            if not (w in SAFE_OPTS or w.startswith('--force-with-lease') or re.fullmatch(r'-[fuqvn]+', w)):
+                raise Deny(f'push option {w} is not allowed')
+            opts.append(w)
+        else:
+            pos.append(w)
+    if len(pos) < 2:
+        raise Deny('name the remote and branch explicitly: git push <remote> <branch>')
+    return d, pos[0], pos[1:], opts
+
+
+def load_allow():
+    entries = []
+    try:
+        with open(ALLOW_FILE) as f:
+            lines = f.readlines()
+    except FileNotFoundError:
+        return entries
+    except OSError as e:
+        print(f'claude-push-gate: cannot read {ALLOW_FILE}: {e}', file=sys.stderr)
+        return entries
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+            entry = {'dir': os.path.realpath(e['dir']), 'remote': e['remote'], 'branch': e['branch']}
+            # entries made before URL pinning have no pushurls; kept so the deny can say so
+            entry['pushurls'] = list(e['pushurls']) if 'pushurls' in e else None
+        except (ValueError, KeyError, TypeError):
+            print(f'claude-push-gate: ignoring bad line {n} in {ALLOW_FILE} (re-add with git-allow-push)',
+                  file=sys.stderr)
+            continue
+        entries.append(entry)
+    return entries
+
+
+def redact(urls):
+    '''hide any user:password in URLs before they go into a message'''
+    return [re.sub(r'//[^/@\s]+@', '//***@', u) for u in urls or []]
+
+
+def local_branch(d, ref):
+    b = ref[len('refs/heads/'):] if ref.startswith('refs/heads/') else ref
+    if git(d, 'rev-parse', '--verify', '-q', f'refs/heads/{b}') is None:
+        raise Deny(f'{ref} is not a local branch')
+    return b
+
+
+def check_allowed(d, remote, refspecs, opts, allow):
+    top = git(d, 'rev-parse', '--show-toplevel')
+    if not top:
+        raise Deny(f'{d} is not a git repository')
+    top = os.path.realpath(top)
+    branches = set()
+    for spec in refspecs:
+        s = spec[1:] if spec.startswith('+') else spec
+        src, sep, dst = s.partition(':')
+        if not src or ':' in dst or '*' in s:
+            raise Deny(f'refspec {spec!r} is not allowed (no deletes, globs or multiple colons)')
+        if src == 'HEAD':
+            cur = git(d, 'symbolic-ref', '--short', '-q', 'HEAD')
+            if not cur:
+                raise Deny('HEAD is detached; push a named branch')
+            srcb = cur
+        else:
+            srcb = local_branch(d, src)
+        if sep and not dst.startswith('refs/'):
+            # git resolves an unqualified destination against the remote's refs, which may be a tag
+            raise Deny(f'write the destination in full: {src}:refs/heads/{dst}')
+        dstb = dst if sep else srcb
+        if dstb.startswith('refs/'):
+            if not dstb.startswith('refs/heads/'):
+                raise Deny(f'destination {dstb} is not a branch')
+            dstb = dstb[len('refs/heads/'):]
+        branches.add(dstb)
+
+    urls = (git(d, 'remote', 'get-url', '--push', '--all', remote) or '').splitlines()
+    for b in sorted(branches):
+        match = [e for e in allow if (e['dir'], e['remote'], e['branch']) == (top, remote, b)]
+        readd = f'git-allow-push --dir {top} --branch {b} --remote {remote}'
+        if not match:
+            raise Deny(f'push to {remote}/{b} from {top} is not allowed (the user can allow it with: {readd})')
+        if all(e['pushurls'] is None for e in match):
+            raise Deny(f'the allow-list entry for {remote}/{b} in {top} predates push-URL pinning and has no '
+                       f'recorded URLs; the user must re-run: {readd}')
+        if all(e['pushurls'] != urls for e in match):
+            raise Deny(f'push URL of {remote} is now {redact(urls)}, not {redact(match[0]["pushurls"])} as when it was allowed '
+                       f'(the user must re-run git-allow-push to accept the new URL)')
+
+    def cfg(key, *flags):
+        # --get gives the effective (last) value when several config files set it
+        return git(d, 'config', *flags, '--get', key)
+    if cfg(f'remote.{remote}.mirror', '--type=bool') == 'true':
+        raise Deny(f'remote.{remote}.mirror is set')
+    if git(d, 'config', '--get-all', f'remote.{remote}.push'):
+        raise Deny(f'remote.{remote}.push is configured and could change the destination')
+    if cfg(f'remote.{remote}.receivepack'):
+        raise Deny(f'remote.{remote}.receivepack is configured')
+    if cfg('push.followTags', '--type=bool') == 'true' and '--no-follow-tags' not in opts:
+        raise Deny('push.followTags is set; add --no-follow-tags')
+    # git applies the two keys in config order, so either one can win; deny if either recurses
+    if ((cfg('push.recurseSubmodules') or 'no') not in ('no', 'false', 'check')
+            or cfg('submodule.recurse', '--type=bool') == 'true'):
+        raise Deny('push.recurseSubmodules or submodule.recurse would push submodules too')
+    return f'{remote}/{",".join(sorted(branches))} from {top}'
+
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return
+    if not isinstance(data, dict) or data.get('tool_name') != 'Bash':
+        return
+    ti = data.get('tool_input')
+    cmd = ti.get('command') if isinstance(ti, dict) else None
+    if not isinstance(cmd, str):
+        return
+    cwd = data.get('cwd') if isinstance(data.get('cwd'), str) else os.getcwd()
+    try:
+        if not suspicious(cmd, cwd):
+            return
+        try:
+            d, remote, refspecs, opts = parse_push(cmd, cwd)
+        except (NotStandalone, ValueError) as e:
+            decide('deny', f'{GENERIC} [{e}]')
+        decide('allow', 'allow-listed push: ' + check_allowed(d, remote, refspecs, opts, load_allow()))
+    except Deny as e:
+        decide('deny', str(e))
+    except Exception as e:
+        decide('deny', f'claude-push-gate internal error on a possible push: {e!r}')
+
+
+if __name__ == '__main__':
+    main()
